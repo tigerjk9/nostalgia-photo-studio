@@ -86,20 +86,16 @@
             </div>
             
             <!-- Error and Loading Section -->
-            <div id="error-message" class="hidden text-center my-4 p-3 bg-red-900/50 text-red-300 rounded-lg max-w-2xl mx-auto"></div>
-            <div id="spinner" class="hidden w-full flex justify-center items-center mt-12">
-                <svg xmlns="http://www.w3.org/2000/svg" width="48" height="48" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1" stroke-linecap="round" stroke-linejoin="round" class="animate-spin text-[#e3d9c6]">
-                    <path d="M21 6v.397a5 5 0 0 1-2.418 4.349l-2.01 1.256a5 5 0 0 0-2.572 4.342V21"/><path d="M3 18v-.397a5 5 0 0 1 2.418-4.349l2.01-1.256a5 5 0 0 0 2.572-4.342V3"/><path d="M3 6h18"/><path d="M3 18h18"/>
-                </svg>
-            </div>
-  
+            <div id="error-message" role="alert" class="hidden text-center my-4 p-3 bg-red-900/50 text-red-300 rounded-lg max-w-2xl mx-auto"></div>
+
             <!-- Results Section -->
             <div id="results-section" class="hidden">
                 <div class="text-center border-b border-gray-700 pb-8 mb-10">
                     <h2 class="text-4xl font-myeongjo font-bold">시간 여행의 기록</h2>
                     <p class="text-gray-400 mt-2">시대의 조각들이 당신의 모습으로 재탄생했습니다.</p>
-                    <div class="flex justify-center items-center gap-4 mt-6">
-                        <button id="download-all-button" class="bg-green-600/80 text-white font-semibold py-2 px-5 rounded-md shadow-md hover:bg-green-500 transition-colors">모두 저장하기</button>
+                    <div class="flex flex-wrap justify-center items-center gap-4 mt-6">
+                        <button id="retry-failed-button" class="hidden bg-[#8a6e50] text-white font-semibold py-2 px-5 rounded-md shadow-md hover:bg-[#a18666] transition-colors">실패한 시대만 다시 만들기</button>
+                        <button id="download-all-button" class="bg-green-600/80 text-white font-semibold py-2 px-5 rounded-md shadow-md hover:bg-green-500 transition-colors disabled:bg-gray-700 disabled:text-gray-500 disabled:cursor-not-allowed">모두 저장하기</button>
                         <button id="reset-button" class="bg-gray-700/80 text-white font-semibold py-2 px-5 rounded-md shadow-md hover:bg-gray-600 transition-colors">새로 시작하기</button>
                     </div>
                 </div>
@@ -124,10 +120,14 @@
 document.addEventListener('DOMContentLoaded', () => {
 
     // --- STATE MANAGEMENT ---
-    let originalImage = null; // { file, base64 }
-    let generatedImages = [];
-    let isGenerating = false;
+    let originalImage = null; // { dataUrl, mimeType, data } — 검증·축소를 마친 사진
+    let generatedImages = []; // [{ name, status: 'loading'|'completed'|'failed', src, error, code, retrying }]
+    let isPreparing = false;
     let apiKey = '';
+    let runId = 0;            // 생성 실행 번호. 새로 시작하면 올라가 이전 실행의 늦은 응답을 버린다
+    let job = null;           // 현재 실행 { run, image, key } — 다시 시도도 같은 실행으로 묶는다
+    let uploadToken = 0;
+    const controllers = new Set();
 
     // --- DOM ELEMENTS ---
     const imageUploadInput = document.getElementById('image-upload');
@@ -139,7 +139,7 @@ document.addEventListener('DOMContentLoaded', () => {
     const generateButtonContainer = document.getElementById('generate-button-container');
     const generateButton = document.getElementById('generate-button');
     const errorMessageDiv = document.getElementById('error-message');
-    const spinner = document.getElementById('spinner');
+    const retryFailedButton = document.getElementById('retry-failed-button');
     const uploadSection = document.getElementById('upload-section');
     const resultsSection = document.getElementById('results-section');
     const resultsGrid = document.getElementById('results-grid');
@@ -172,6 +172,28 @@ document.addEventListener('DOMContentLoaded', () => {
       { name: "2000년대 싸이월드 감성", prompt: "An early 2000s South Korean 'Cyworld' style digital camera photo of the person in the image. It should be slightly low-resolution with a distinct digital grain, taken from a high angle (얼짱 각도). The mood should be sentimental or playful. The final image should not contain any text or letters." },
     ];
 
+    const API_URL = 'https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image:generateContent';
+    const REQUEST_TIMEOUT_MS = 90000; // 이미지 생성이라 넉넉히
+    const RETRIES_429 = 3;
+    const MAX_SIDE = 1536;            // 보내기 전 사진의 긴 변 상한
+    const MAX_FILE_BYTES = 40 * 1024 * 1024;
+
+    const ERRORS = {
+        key: { short: 'API 키를 확인해 주세요', long: "API 키가 올바르지 않거나 이 모델을 쓸 권한이 없어요. '새로 시작하기'를 눌러 키를 다시 확인해 주세요." },
+        quota: { short: '사용량 한도를 넘었어요', long: '사용량 한도를 넘었어요. 1~2분 뒤에 다시 시도해 주세요.' },
+        server: { short: '서버에 일시적인 문제가 있어요', long: 'Gemini 서버에 일시적인 문제가 있어요. 잠시 후 다시 시도해 주세요.' },
+        network: { short: '인터넷 연결을 확인해 주세요', long: '서버에 연결하지 못했어요. 인터넷 연결을 확인한 뒤 다시 시도해 주세요.' },
+        timeout: { short: '90초 넘게 응답이 없어요', long: '90초가 지나도 응답이 없어 요청을 멈췄어요. 잠시 후 다시 시도해 주세요.' },
+        blocked: { short: '사진 속 인물 보호 정책 때문에 이 시대는 만들지 못했어요', long: '사진 속 인물 보호 정책 때문에 만들지 못했어요. 다른 사진으로 시도해 보세요.' },
+        format: { short: '응답을 읽지 못했어요', long: '서버 응답을 읽지 못했어요. 잠시 후 다시 시도해 주세요.' },
+        model: { short: '지금은 이 모델을 쓸 수 없어요', long: '이미지 생성 모델을 지금 쓸 수 없어요. 잠시 후 다시 시도해 주세요.' },
+        request: { short: '요청이 거절됐어요', long: '요청이 거절됐어요. 다른 사진으로 시도해 보세요.' },
+        unknown: { short: '알 수 없는 오류', long: '알 수 없는 오류로 만들지 못했어요. 잠시 후 다시 시도해 주세요.' },
+    };
+    class GenError extends Error {
+        constructor(kind, detail = '', code = 0) { super(detail || kind); this.kind = kind; this.code = code; }
+    }
+
     // --- UI UPDATE FUNCTIONS ---
     const showError = (message) => {
         errorMessageDiv.textContent = message;
@@ -182,18 +204,37 @@ document.addEventListener('DOMContentLoaded', () => {
         errorMessageDiv.classList.add('hidden');
     };
     const updateGenerateButtonState = () => {
-        generateButton.disabled = isGenerating || !apiKey || !originalImage;
+        generateButton.disabled = isPreparing || !apiKey || !originalImage;
+    };
+    const isBusy = () => generatedImages.some((img) => img.status === 'loading');
+    const reasonText = (image) => {
+        const e = ERRORS[image.error] || ERRORS.unknown;
+        return image.error === 'unknown' && image.code ? `${e.short} (코드 ${image.code})` : e.short;
+    };
+    // 실행이 모두 끝나면 실패를 한 줄로 요약한다(요청마다 배너를 덮어쓰지 않는다)
+    const updateSummary = () => {
+        if (isBusy()) return;
+        const failed = generatedImages.filter((img) => img.status === 'failed');
+        if (!failed.length) return clearError();
+        const kinds = [...new Set(failed.map((img) => img.error))];
+        if (kinds.length === 1 && kinds[0] === 'key') return showError(ERRORS.key.long);
+        let msg = `${generatedImages.length}개 중 ${failed.length}개를 만들지 못했어요. '실패한 시대만 다시 만들기'를 누르면 그 시대만 다시 만들어요.`;
+        if (kinds.length === 1) msg += ` ${(ERRORS[kinds[0]] || ERRORS.unknown).long}`;
+        showError(msg);
     };
     const renderResultsGrid = () => {
         resultsGrid.innerHTML = '';
+        const busy = isBusy();
+        downloadAllButton.disabled = busy || !generatedImages.some((img) => img.status === 'completed');
+        retryFailedButton.classList.toggle('hidden', busy || !generatedImages.some((img) => img.status === 'failed'));
         generatedImages.forEach((image, index) => {
             const card = document.createElement('div');
             card.className = "bg-black/20 rounded-md shadow-lg transition-all duration-300 ease-in-out hover:shadow-2xl hover:shadow-black/50 hover:-translate-y-2 group border border-gray-800 flex flex-col";
             
-            const imageContainerContent = 
-                image.status === 'completed' ? `<img src="${image.src}" alt="${image.name}" class="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105" style="transform: scaleX(1.1)">` :
-                image.status === 'failed' ? `<div class="text-red-400 p-4 text-center">생성 실패</div>` :
-                `<div class="w-full h-full flex items-center justify-center"><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="animate-spin text-gray-500"><path d="M21 12a9 9 0 1 1-6.219-8.56"></path></svg></div>`;
+            const imageContainerContent =
+                image.status === 'completed' ? `<img src="${image.src}" alt="${image.name}" class="w-full h-full object-cover transition-transform duration-300 group-hover:scale-105">` :
+                image.status === 'failed' ? `<div class="p-4 text-center flex flex-col items-center gap-3"><p class="text-red-400 font-semibold">생성 실패</p><p class="text-sm text-red-300/90">${reasonText(image)}</p><button type="button" data-index="${index}" class="retry-button bg-[#8a6e50] text-white font-semibold py-2 px-5 rounded-md shadow-md hover:bg-[#a18666] transition-colors">다시 시도</button></div>` :
+                `<div class="w-full h-full flex flex-col items-center justify-center gap-3"><svg xmlns="http://www.w3.org/2000/svg" width="24" height="24" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" class="animate-spin text-gray-500"><path d="M21 12a9 9 0 1 1-6.219-8.56"></path></svg>${image.retrying ? '<p class="text-sm text-gray-400">잠시 후 다시 시도하는 중…</p>' : ''}</div>`;
 
             card.innerHTML = `
                 <div class="w-full h-72 bg-black rounded-t-md flex items-center justify-center overflow-hidden ${image.status === 'completed' ? 'cursor-pointer' : ''}" data-index="${index}">
@@ -217,89 +258,210 @@ document.addEventListener('DOMContentLoaded', () => {
     };
 
     // --- CORE LOGIC FUNCTIONS ---
-    const handleImageChange = (e) => {
-        const file = e.target.files[0];
-        if (file) {
-            clearError();
-            const reader = new FileReader();
-            reader.onloadend = () => {
-                originalImage = { file: file, base64: reader.result };
-                imagePreview.src = originalImage.base64;
-                imagePlaceholder.classList.add('hidden');
-                imagePreviewContainer.classList.remove('hidden');
-                uploadLabel.textContent = '다른 사진 선택';
-                generateButtonContainer.classList.remove('hidden');
-                updateGenerateButtonState();
-            };
-            reader.readAsDataURL(file);
-        }
-    };
-
-    const getBase64Data = (dataUrl) => dataUrl.split(',')[1];
-
-    const generateImageAPI = async (userApiKey, prompt, base64ImageData, retries = 3, delay = 1000) => {
-        const apiUrl = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash-image:generateContent?key=${userApiKey}`;
-        const payload = {
-            contents: [{ parts: [{ text: prompt }, { inlineData: { mimeType: "image/jpeg", data: base64ImageData } }] }],
-            generationConfig: { responseModalities: ['IMAGE'] },
-        };
-        try {
-            const response = await fetch(apiUrl, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(payload) });
-            if (!response.ok) {
-                if (response.status === 429 && retries > 0) {
-                    await new Promise(res => setTimeout(res, delay));
-                    return generateImageAPI(userApiKey, prompt, base64ImageData, retries - 1, delay * 2);
-                }
-                const errorData = await response.json();
-                throw new Error(errorData.error?.message || `API 요청 실패: ${response.status}`);
+    // 사진을 디코딩해 긴 변 MAX_SIDE 이하의 JPEG로 바꾼다. 보내는 mimeType과 실제 데이터가 항상 같다.
+    const prepareImage = (file) => new Promise((resolve, reject) => {
+        const url = URL.createObjectURL(file);
+        const img = new Image();
+        img.onload = () => {
+            try {
+                const w0 = img.naturalWidth, h0 = img.naturalHeight;
+                if (!w0 || !h0) throw new Error('decode');
+                const scale = Math.min(1, MAX_SIDE / Math.max(w0, h0));
+                const canvas = document.createElement('canvas');
+                canvas.width = Math.max(1, Math.round(w0 * scale));
+                canvas.height = Math.max(1, Math.round(h0 * scale));
+                const ctx = canvas.getContext('2d');
+                ctx.fillStyle = '#ffffff'; // 투명 PNG가 검게 변하지 않도록
+                ctx.fillRect(0, 0, canvas.width, canvas.height);
+                ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+                const dataUrl = canvas.toDataURL('image/jpeg', 0.9);
+                if (!dataUrl.startsWith('data:image/jpeg')) throw new Error('encode');
+                resolve({ dataUrl, mimeType: 'image/jpeg', data: dataUrl.split(',')[1] });
+            } catch (err) {
+                reject(err);
+            } finally {
+                URL.revokeObjectURL(url);
             }
-            const result = await response.json();
-            const base64Data = result?.candidates?.[0]?.content?.parts?.find(p => p.inlineData)?.inlineData?.data;
-            if (!base64Data) throw new Error("API 응답에서 이미지 데이터를 찾을 수 없습니다.");
-            return `data:image/png;base64,${base64Data}`;
-        } catch (err) {
-            console.error(`Error generating image for prompt "${prompt}":`, err);
-            showError(`이미지 생성 오류: ${err.message}`);
-            return null;
+        };
+        img.onerror = () => { URL.revokeObjectURL(url); reject(new Error('decode')); };
+        img.src = url;
+    });
+
+    const handleImageChange = async (e) => {
+        const file = e.target.files[0];
+        if (!file) return;
+        const token = ++uploadToken;
+        clearError();
+        const reject = (message) => {
+            imageUploadInput.value = '';
+            showError(message);
+        };
+        if (!/^image\//.test(file.type)) return reject('이미지 파일(JPG, PNG 등)만 올릴 수 있어요. 다른 파일을 골라 주세요.');
+        if (file.size > MAX_FILE_BYTES) return reject('사진 파일이 너무 커요. 40MB 이하의 사진을 골라 주세요.');
+
+        isPreparing = true;
+        updateGenerateButtonState();
+        uploadLabel.textContent = '사진 준비 중…';
+        try {
+            const prepared = await prepareImage(file);
+            if (token !== uploadToken) return;
+            originalImage = prepared;
+            imagePreview.src = prepared.dataUrl;
+            imagePlaceholder.classList.add('hidden');
+            imagePreviewContainer.classList.remove('hidden');
+            generateButtonContainer.classList.remove('hidden');
+        } catch {
+            if (token !== uploadToken) return;
+            reject('사진을 열지 못했어요. 손상되었거나 브라우저가 읽을 수 없는 형식이에요. 다른 사진으로 시도해 주세요.');
+        } finally {
+            if (token === uploadToken) {
+                isPreparing = false;
+                uploadLabel.textContent = originalImage ? '다른 사진 선택' : '사진 선택하기';
+                updateGenerateButtonState();
+            }
         }
     };
 
-    const handleGenerateClick = async () => {
+    const wait = (ms, signal) => new Promise((resolve, reject) => {
+        if (signal.aborted) return reject(new GenError('cancelled'));
+        const timer = setTimeout(() => { signal.removeEventListener('abort', onAbort); resolve(); }, ms);
+        const onAbort = () => { clearTimeout(timer); reject(new GenError('cancelled')); };
+        signal.addEventListener('abort', onAbort, { once: true });
+    });
+
+    // 요청 한 번. 응답 본문까지 읽는 동안 시간 제한이 걸려 있고, 사용자 취소(signal)와 구분한다.
+    const requestOnce = async (body, key, signal) => {
+        if (signal.aborted) throw new GenError('cancelled');
+        const ctrl = new AbortController();
+        let timedOut = false;
+        const timer = setTimeout(() => { timedOut = true; ctrl.abort(); }, REQUEST_TIMEOUT_MS);
+        const stop = () => ctrl.abort();
+        signal.addEventListener('abort', stop);
+        try {
+            const response = await fetch(API_URL, {
+                method: 'POST',
+                headers: { 'Content-Type': 'application/json', 'x-goog-api-key': key },
+                body,
+                signal: ctrl.signal,
+            });
+            return { status: response.status, text: await response.text() };
+        } catch (err) {
+            if (signal.aborted) throw new GenError('cancelled');
+            if (timedOut) throw new GenError('timeout');
+            throw new GenError('network', err?.message);
+        } finally {
+            clearTimeout(timer);
+            signal.removeEventListener('abort', stop);
+        }
+    };
+
+    const parseResponse = (status, text) => {
+        let json = null;
+        try { json = JSON.parse(text); } catch { /* HTML 오류 페이지 등 — 상태 코드로 판단 */ }
+        if (status < 200 || status >= 300) {
+            const detail = json?.error?.message || '';
+            if (status === 401 || status === 403 || (status === 400 && /api[ _-]?key/i.test(detail))) throw new GenError('key', detail);
+            if (status === 429) throw new GenError('quota', detail);
+            if (status === 404) throw new GenError('model', detail);
+            if (status >= 500) throw new GenError('server', detail);
+            if (status === 400) throw new GenError('request', detail);
+            throw new GenError('unknown', detail, status);
+        }
+        if (!json) throw new GenError('format');
+        if (json.promptFeedback?.blockReason) throw new GenError('blocked', json.promptFeedback.blockReason);
+        const candidate = json.candidates?.[0];
+        const inline = candidate?.content?.parts?.find((p) => p.inlineData?.data)?.inlineData;
+        if (inline) {
+            const mime = /^image\/[\w.+-]+$/.test(inline.mimeType || '') ? inline.mimeType : 'image/png';
+            return `data:${mime};base64,${inline.data}`;
+        }
+        // 이미지 없이 글만 왔거나 안전 사유로 끝난 응답
+        if (/SAFETY|PROHIBITED|BLOCK|RECITATION/.test(candidate?.finishReason || '') || candidate?.content?.parts?.some((p) => p.text)) {
+            throw new GenError('blocked', candidate?.finishReason);
+        }
+        throw new GenError('format');
+    };
+
+    const generateImageAPI = async (userApiKey, prompt, image, { signal, onRetry }) => {
+        if (!/^[\x21-\x7e]+$/.test(userApiKey)) throw new GenError('key'); // 헤더에 넣을 수 없는 문자
+        const body = JSON.stringify({
+            contents: [{ parts: [{ text: prompt }, { inlineData: { mimeType: image.mimeType, data: image.data } }] }],
+            generationConfig: { responseModalities: ['IMAGE'] },
+        });
+        let delay = 1000;
+        for (let attempt = 0; ; attempt++) {
+            const { status, text } = await requestOnce(body, userApiKey, signal);
+            if (status === 429 && attempt < RETRIES_429) {
+                onRetry?.();
+                await wait(delay, signal);
+                delay *= 2;
+                continue;
+            }
+            return parseResponse(status, text);
+        }
+    };
+
+    const updateImage = (index, patch) => {
+        generatedImages[index] = { ...generatedImages[index], ...patch };
+        renderResultsGrid();
+    };
+
+    // 한 시대를 생성한다. 응답이 왔을 때 실행 번호가 바뀌었으면(새로 시작) 결과를 버린다.
+    const runEra = async (index, current) => {
+        const style = VINTAGE_STYLES[index];
+        const ctrl = new AbortController();
+        controllers.add(ctrl);
+        const isCurrent = () => current.run === runId;
+        updateImage(index, { status: 'loading', src: null, error: null, code: 0, retrying: false });
+        try {
+            const src = await generateImageAPI(current.key, style.prompt, current.image, {
+                signal: ctrl.signal,
+                onRetry: () => { if (isCurrent()) updateImage(index, { retrying: true }); },
+            });
+            if (!isCurrent()) return;
+            updateImage(index, { status: 'completed', src, retrying: false });
+        } catch (err) {
+            if (!isCurrent()) return;
+            console.warn(`[${style.name}] 생성 실패:`, err.kind, err.message);
+            const kind = err instanceof GenError && err.kind !== 'cancelled' ? err.kind : 'unknown';
+            updateImage(index, { status: 'failed', error: kind, code: err.code || 0, retrying: false });
+        } finally {
+            controllers.delete(ctrl);
+        }
+        updateSummary();
+    };
+
+    const retryEras = (indices) => {
+        if (!job) return;
+        const targets = indices.filter((i) => generatedImages[i]?.status === 'failed');
+        if (!targets.length) return;
+        clearError();
+        targets.forEach((i) => runEra(i, job));
+    };
+
+    const handleGenerateClick = () => {
         if (!originalImage || !apiKey) {
             showError("사진을 선택하고 API 키를 입력해주세요.");
             return;
         }
+        if (isPreparing) return;
 
-        isGenerating = true;
-        updateGenerateButtonState();
+        job = { run: ++runId, image: originalImage, key: apiKey };
         clearError();
         uploadSection.classList.add('hidden');
-        spinner.classList.remove('hidden');
-        
         generatedImages = VINTAGE_STYLES.map(style => ({ name: style.name, status: 'loading', src: null }));
-        renderResultsGrid(); // Show loading spinners in cards
         resultsSection.classList.remove('hidden');
-        spinner.classList.add('hidden'); // Hide main spinner, use card spinners
-
-        const originalBase64Data = getBase64Data(originalImage.base64);
-        
-        const generationPromises = VINTAGE_STYLES.map((style, index) =>
-            generateImageAPI(apiKey, style.prompt, originalBase64Data).then(src => {
-                generatedImages[index] = { name: style.name, status: src ? 'completed' : 'failed', src: src };
-                renderResultsGrid(); // Re-render the grid to update the specific card
-            })
-        );
-
-        await Promise.all(generationPromises);
-        isGenerating = false;
-        updateGenerateButtonState();
+        renderResultsGrid(); // 카드마다 로딩 표시
+        VINTAGE_STYLES.forEach((_, index) => runEra(index, job));
     };
+
+    const extOf = (src) => (/^data:image\/jpe?g/.test(src) ? 'jpg' : /^data:image\/webp/.test(src) ? 'webp' : 'png');
 
     const handleDownload = (imageSrc, filename) => {
         if (!imageSrc) return;
         const link = document.createElement('a');
         link.href = imageSrc;
-        link.download = `${filename.replace(/\s/g, '_')}.png`;
+        link.download = `${filename.replace(/\s/g, '_')}.${extOf(imageSrc)}`;
         document.body.appendChild(link);
         link.click();
         document.body.removeChild(link);
@@ -310,13 +472,14 @@ document.addEventListener('DOMContentLoaded', () => {
             showError("다운로드 라이브러리를 불러오는 중입니다. 잠시 후 다시 시도해주세요.");
             return;
         }
+        const done = generatedImages.filter(img => img.status === 'completed');
+        if (isBusy() || !done.length) return; // 생성 중이거나 완성된 사진이 없으면 빈 ZIP을 만들지 않는다
         const zip = new window.JSZip();
-        const imagePromises = generatedImages
-            .filter(img => img.status === 'completed')
+        const imagePromises = done
             .map(async (img) => {
                 const response = await fetch(img.src);
                 const blob = await response.blob();
-                zip.file(`${img.name.replace(/\s/g, '_')}.png`, blob);
+                zip.file(`${img.name.replace(/\s/g, '_')}.${extOf(img.src)}`, blob);
             });
         await Promise.all(imagePromises);
         zip.generateAsync({ type: "blob" }).then((content) => {
@@ -330,10 +493,17 @@ document.addEventListener('DOMContentLoaded', () => {
     };
 
     const handleReset = () => {
+        // 진행 중인 요청을 모두 멈추고, 늦게 도착한 응답은 runId가 달라 버려진다
+        runId++;
+        job = null;
+        uploadToken++;
+        controllers.forEach((ctrl) => ctrl.abort());
+        controllers.clear();
         originalImage = null;
         generatedImages = [];
-        isGenerating = false;
+        isPreparing = false;
         gallery?.reset();
+        imageModal.classList.remove('show');
         
         imageUploadInput.value = ''; // Reset file input
         imagePreview.src = '';
@@ -352,17 +522,23 @@ document.addEventListener('DOMContentLoaded', () => {
     // --- EVENT LISTENERS ---
     imageUploadInput.addEventListener('change', handleImageChange);
     apiKeyInput.addEventListener('input', (e) => {
-        apiKey = e.target.value;
+        apiKey = e.target.value.trim();
         clearError();
         updateGenerateButtonState();
     });
     generateButton.addEventListener('click', handleGenerateClick);
     resetButton.addEventListener('click', handleReset);
     downloadAllButton.addEventListener('click', handleDownloadAll);
+    retryFailedButton.addEventListener('click', () => retryEras(generatedImages.map((_, i) => i)));
 
     // Event delegation for results grid
     resultsGrid.addEventListener('click', (e) => {
         const target = e.target;
+        const retryBtn = target.closest('.retry-button');
+        if (retryBtn) {
+            retryEras([Number(retryBtn.dataset.index)]);
+            return;
+        }
         const downloadBtn = target.closest('.download-button');
         if (downloadBtn) {
             const index = downloadBtn.dataset.index;
